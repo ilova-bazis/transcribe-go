@@ -1,7 +1,6 @@
 package whisper
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -14,8 +13,7 @@ import (
 )
 
 const (
-	BaseModelRepo  = "ggerganov/whisper.cpp"
-	TajikModelRepo = "re-skill/whisper-large-v3-turbo-tj"
+	BaseModelRepo = "ggerganov/whisper.cpp"
 )
 
 var baseModelFiles = map[string]string{
@@ -25,14 +23,6 @@ var baseModelFiles = map[string]string{
 	"medium":   "ggml-medium.bin",
 	"large":    "ggml-large-v3.bin",
 	"large-v3": "ggml-large-v3.bin",
-}
-
-var tajikCandidates = []string{
-	"ggml-whisper-large-tj.bin",
-	"ggml-large-v3-turbo-tj.bin",
-	"ggml-model.bin",
-	"gguf-large-v3-turbo-tj.gguf",
-	"gguf-model.gguf",
 }
 
 func NormalizeLanguage(lang string) string {
@@ -49,6 +39,18 @@ func NormalizeModelName(model string) string {
 		return "large-v3"
 	}
 	return value
+}
+
+func ModelVariant(model string, modelPath string) string {
+	name := NormalizeModelName(model)
+	if _, ok := baseModelFiles[name]; ok {
+		return name
+	}
+	base := strings.TrimSpace(filepath.Base(modelPath))
+	base = strings.TrimSuffix(base, filepath.Ext(base))
+	base = strings.TrimPrefix(base, "ggml-")
+	base = strings.TrimPrefix(base, "gguf-")
+	return base
 }
 
 func EnsureWhisperBin() (string, error) {
@@ -69,18 +71,29 @@ func EnsureModel(model, lang, modelDir, explicitPath string) (string, error) {
 		if _, err := os.Stat(explicitPath); err != nil {
 			return "", fmt.Errorf("model path not found: %s", explicitPath)
 		}
+		if err := ValidateModelLanguage(explicitPath, lang, lang == ""); err != nil {
+			return "", err
+		}
 		return explicitPath, nil
+	}
+	if model != "" {
+		if _, err := os.Stat(model); err == nil {
+			if err := ValidateModelLanguage(model, lang, lang == ""); err != nil {
+				return "", err
+			}
+			return model, nil
+		}
 	}
 	if err := utils.EnsureDir(modelDir); err != nil {
 		return "", err
-	}
-	if NormalizeLanguage(lang) == "tg" {
-		return ensureTajikModel(modelDir)
 	}
 	modelName := NormalizeModelName(model)
 	filename, ok := baseModelFiles[modelName]
 	if !ok {
 		return "", fmt.Errorf("unsupported model: %s", model)
+	}
+	if err := ValidateModelLanguage(filename, lang, lang == ""); err != nil {
+		return "", err
 	}
 	target := filepath.Join(modelDir, filename)
 	if _, err := os.Stat(target); err == nil {
@@ -94,65 +107,26 @@ func EnsureModel(model, lang, modelDir, explicitPath string) (string, error) {
 	return target, nil
 }
 
-func ensureTajikModel(modelDir string) (string, error) {
-	for _, candidate := range tajikCandidates {
-		path := filepath.Join(modelDir, candidate)
-		if _, err := os.Stat(path); err == nil {
-			return path, nil
-		}
+func ValidateModelLanguage(model string, lang string, autoMode bool) error {
+	if !LooksEnglishOnlyModel(model) {
+		return nil
 	}
-	files, err := listHFFiles(TajikModelRepo)
-	if err != nil {
-		return "", err
+	requested := NormalizeLanguage(lang)
+	if requested == "" && !autoMode {
+		return nil
 	}
-	for _, name := range files {
-		lower := strings.ToLower(name)
-		if !strings.HasSuffix(lower, ".bin") && !strings.HasSuffix(lower, ".gguf") {
-			continue
-		}
-		if !strings.Contains(lower, "ggml") && !strings.Contains(lower, "gguf") {
-			continue
-		}
-		target := filepath.Join(modelDir, name)
-		utils.LogStage("MODEL", fmt.Sprintf("Downloading Tajik model %s", name))
-		url := fmt.Sprintf("https://huggingface.co/%s/resolve/main/%s", TajikModelRepo, name)
-		if err := downloadFile(url, target); err != nil {
-			return "", err
-		}
-		return target, nil
+	if requested == "en" {
+		return nil
 	}
-	return "", errors.New("no ggml/gguf artifact found for Tajik model")
+	if requested == "" && autoMode {
+		return fmt.Errorf("english-only model is incompatible with auto language mode: %s", model)
+	}
+	return fmt.Errorf("english-only model is incompatible with requested language %q: %s", requested, model)
 }
 
-func listHFFiles(repo string) ([]string, error) {
-	url := fmt.Sprintf("https://huggingface.co/api/models/%s", repo)
-	resp, err := http.Get(url)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("unexpected status: %s", resp.Status)
-	}
-	payload := map[string]any{}
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
-		return nil, err
-	}
-	siblings, ok := payload["siblings"].([]any)
-	if !ok {
-		return nil, nil
-	}
-	files := make([]string, 0, len(siblings))
-	for _, entry := range siblings {
-		item, ok := entry.(map[string]any)
-		if !ok {
-			continue
-		}
-		if name, ok := item["rfilename"].(string); ok {
-			files = append(files, name)
-		}
-	}
-	return files, nil
+func LooksEnglishOnlyModel(model string) bool {
+	lower := strings.ToLower(strings.TrimSpace(filepath.Base(model)))
+	return strings.Contains(lower, ".en") || strings.Contains(lower, "-en") || strings.Contains(lower, "_en")
 }
 
 func downloadFile(url, destination string) error {

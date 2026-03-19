@@ -2,6 +2,8 @@ package splitter
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -15,9 +17,12 @@ var (
 	silenceEndRe   = regexp.MustCompile(`silence_end:\s*(\d+(?:\.\d+)?)`)
 )
 
-func GetMediaDuration(inputPath string) (float64, error) {
+func GetMediaDuration(inputPath string, ffprobeBin string) (float64, error) {
+	if strings.TrimSpace(ffprobeBin) == "" {
+		ffprobeBin = "ffprobe"
+	}
 	stdout, stderr, err := utils.RunCommand([]string{
-		"ffprobe",
+		ffprobeBin,
 		"-v",
 		"error",
 		"-show_entries",
@@ -29,7 +34,7 @@ func GetMediaDuration(inputPath string) (float64, error) {
 	if err != nil {
 		return 0, &utils.CommandError{
 			Message: "Failed to read media duration",
-			Command: []string{"ffprobe", inputPath},
+			Command: []string{ffprobeBin, inputPath},
 			Stderr:  stderr,
 			Stdout:  stdout,
 		}
@@ -42,9 +47,44 @@ func GetMediaDuration(inputPath string) (float64, error) {
 	return duration, nil
 }
 
-func DetectSilences(inputPath string, noiseDB int, minDuration float64) ([][2]float64, error) {
+func NormalizeAudio(inputPath string, workDir string, ffmpegBin string) (string, error) {
+	if strings.TrimSpace(ffmpegBin) == "" {
+		ffmpegBin = "ffmpeg"
+	}
+	if err := utils.EnsureDir(workDir); err != nil {
+		return "", err
+	}
+	normalizedPath := filepath.Join(workDir, "normalized.wav")
 	cmd := []string{
-		"ffmpeg",
+		ffmpegBin,
+		"-y",
+		"-i",
+		inputPath,
+		"-ar",
+		"16000",
+		"-ac",
+		"1",
+		"-c:a",
+		"pcm_s16le",
+		normalizedPath,
+	}
+	utils.LogStage("NORMALIZE", "Preparing normalized audio")
+	if _, stderr, err := utils.RunCommand(cmd, nil); err != nil {
+		return "", &utils.CommandError{
+			Message: "Audio normalization failed",
+			Command: cmd,
+			Stderr:  stderr,
+		}
+	}
+	return normalizedPath, nil
+}
+
+func DetectSilences(inputPath string, noiseDB int, minDuration float64, ffmpegBin string) ([][2]float64, error) {
+	if strings.TrimSpace(ffmpegBin) == "" {
+		ffmpegBin = "ffmpeg"
+	}
+	cmd := []string{
+		ffmpegBin,
 		"-i",
 		inputPath,
 		"-af",
@@ -157,7 +197,8 @@ func planChunks(totalDuration float64, silences [][2]float64, chunkSize float64,
 			if latestEnd != nil {
 				cut = latestEnd
 			} else {
-				return nil, fmt.Errorf("no silence window available to split audio")
+				cutValue := targetEnd
+				cut = &cutValue
 			}
 		}
 		chunks = append(chunks, [2]float64{current, *cut})
@@ -167,12 +208,15 @@ func planChunks(totalDuration float64, silences [][2]float64, chunkSize float64,
 	return chunks, nil
 }
 
-func ExtractChunks(inputPath, outputDir string, chunkSize float64, noiseDB int, minDuration float64, maxDuration *float64, overlapSeconds float64) ([]config.Chunk, error) {
-	totalDuration, err := GetMediaDuration(inputPath)
+func ExtractChunks(inputPath string, workDir string, chunkSize float64, noiseDB int, minDuration float64, maxDuration *float64, overlapSeconds float64, ffmpegBin string, ffprobeBin string) ([]config.Chunk, error) {
+	if strings.TrimSpace(ffmpegBin) == "" {
+		ffmpegBin = "ffmpeg"
+	}
+	totalDuration, err := GetMediaDuration(inputPath, ffprobeBin)
 	if err != nil {
 		return nil, err
 	}
-	silences, err := DetectSilences(inputPath, noiseDB, minDuration)
+	silences, err := DetectSilences(inputPath, noiseDB, minDuration, ffmpegBin)
 	if err != nil {
 		return nil, err
 	}
@@ -182,7 +226,7 @@ func ExtractChunks(inputPath, outputDir string, chunkSize float64, noiseDB int, 
 		return nil, err
 	}
 
-	chunkDir := filepathJoin(outputDir, "chunks")
+	chunkDir := filepath.Join(workDir, "chunks")
 	if err := utils.EnsureDir(chunkDir); err != nil {
 		return nil, err
 	}
@@ -199,9 +243,9 @@ func ExtractChunks(inputPath, outputDir string, chunkSize float64, noiseDB int, 
 			}
 		}
 		duration := baseEnd - start
-		outputPath := filepathJoin(chunkDir, fmt.Sprintf("chunk_%04d.wav", idx+1))
+		outputPath := filepath.Join(chunkDir, fmt.Sprintf("chunk_%04d.wav", idx+1))
 		cmd := []string{
-			"ffmpeg",
+			ffmpegBin,
 			"-y",
 			"-i",
 			inputPath,
@@ -217,7 +261,7 @@ func ExtractChunks(inputPath, outputDir string, chunkSize float64, noiseDB int, 
 			"pcm_s16le",
 			outputPath,
 		}
-		utils.LogStage("SPLIT", fmt.Sprintf("Extracting chunk %d (%.2fs → %.2fs)", idx+1, start, baseEnd))
+		utils.LogStage("SPLIT", fmt.Sprintf("Extracting chunk %d (%.2fs -> %.2fs)", idx+1, start, baseEnd))
 		if _, stderr, err := utils.RunCommand(cmd, nil); err != nil {
 			return nil, &utils.CommandError{
 				Message: "Chunk extraction failed",
@@ -239,20 +283,15 @@ func ExtractChunks(inputPath, outputDir string, chunkSize float64, noiseDB int, 
 	return chunks, nil
 }
 
-func filepathJoin(parts ...string) string {
-	if len(parts) == 0 {
-		return ""
+func CleanupWorkDir(workDir string, keep bool) error {
+	if keep || strings.TrimSpace(workDir) == "" {
+		return nil
 	}
-	path := parts[0]
-	for _, part := range parts[1:] {
-		if part == "" {
-			continue
+	if _, err := os.Stat(workDir); err != nil {
+		if os.IsNotExist(err) {
+			return nil
 		}
-		if strings.HasSuffix(path, "/") {
-			path = path + strings.TrimPrefix(part, "/")
-		} else {
-			path = path + "/" + strings.TrimPrefix(part, "/")
-		}
+		return err
 	}
-	return path
+	return os.RemoveAll(workDir)
 }

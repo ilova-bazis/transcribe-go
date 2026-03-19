@@ -9,7 +9,9 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
+	"transcribe-go/internal/apperr"
 	"transcribe-go/internal/config"
 	"transcribe-go/internal/merge"
 	"transcribe-go/internal/output"
@@ -19,188 +21,368 @@ import (
 	"transcribe-go/internal/worker"
 )
 
+const (
+	cliVersion                  = "dev"
+	defaultChunkSize            = "15m"
+	defaultPromptLength         = 250
+	defaultLanguageModeExplicit = "explicit"
+	defaultLanguageModeAuto     = "auto"
+	defaultLogFormatText        = "text"
+	defaultLogFormatJSON        = "json"
+)
+
 func main() {
-	log.SetFlags(log.Ltime)
+	log.SetFlags(0)
 
-	input := flag.String("input", "", "Path to input audio/video file")
-	outDir := flag.String("out", "", "Output directory")
-	model := flag.String("model", "large-v3", "Model size: tiny, base, small, medium, large-v3")
-	modelPath := flag.String("model-path", "", "Explicit model file path")
-	modelDir := flag.String("model-dir", "", "Model cache directory")
-	lang := flag.String("lang", "auto", "Language code or auto")
-	chunkSize := flag.String("chunk-size", "15m", "Target chunk size (e.g. 15m)")
-	concurrency := flag.Int("concurrency", 0, "Max parallel workers")
-	maxLen := flag.Int("max-len", 0, "Max segment length (chars)")
-	maxContext := flag.Int("max-context", 0, "Max text context tokens")
-	audioCtx := flag.Int("audio-ctx", 0, "Audio context size")
-	vad := flag.Bool("vad", false, "Enable VAD splitting")
-	vadMax := flag.Float64("vad-max-speech-duration-s", 0, "Max speech duration per VAD segment (seconds)")
-	noFlash := flag.Bool("no-flash-attn", false, "Disable flash attention")
-	noGPU := flag.Bool("no-gpu", false, "Disable GPU usage")
-	overlap := flag.Float64("overlap", -1, "Audio overlap between chunks (seconds)")
-	carryPrompt := flag.Bool("carry-prompt", false, "Carry previous chunk text as prompt")
-	noCarryPrompt := flag.Bool("no-carry-prompt", false, "Disable prompt carry")
-	promptLength := flag.Int("prompt-length", 250, "Prompt length in characters when carry is enabled")
-
-	flag.Parse()
-
-	if *input == "" || *outDir == "" {
-		fmt.Println("--input and --out are required")
-		os.Exit(1)
-	}
-
-	if *carryPrompt && *noCarryPrompt {
-		fmt.Println("--carry-prompt and --no-carry-prompt are mutually exclusive")
-		os.Exit(1)
-	}
-
-	if *promptLength <= 0 {
-		fmt.Println("--prompt-length must be positive")
-		os.Exit(1)
-	}
-
-	inputPath, _ := filepath.Abs(*input)
-	outputDir, _ := filepath.Abs(*outDir)
-
-	if _, err := os.Stat(inputPath); err != nil {
-		fmt.Printf("Input file not found: %s\n", inputPath)
-		os.Exit(1)
-	}
-	if err := utils.EnsureDir(outputDir); err != nil {
-		fmt.Printf("Failed to create output dir: %v\n", err)
-		os.Exit(1)
-	}
-
-	if *modelDir == "" {
-		if env := os.Getenv("TRANSCRIBE_MODEL_DIR"); env != "" {
-			*modelDir = env
-		} else {
-			cacheDir, err := utils.DefaultCacheDir()
-			if err != nil {
-				fmt.Printf("Failed to resolve cache dir: %v\n", err)
-				os.Exit(1)
-			}
-			*modelDir = cacheDir
-		}
-	}
-
-	whisperBin, err := whisper.EnsureWhisperBin()
+	startedAt := time.Now().UTC()
+	cfg, err := parseConfig(os.Args[1:])
 	if err != nil {
-		fmt.Printf("%v\n", err)
-		os.Exit(1)
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		os.Exit(apperr.ExitCode(err))
 	}
+	paths := output.RequiredPaths(cfg.OutputDir)
+	utils.ConfigureLogging(cfg.LogFormat, cfg.Verbose)
+	utils.SetCommandTimeout(time.Duration(cfg.TimeoutSeconds) * time.Second)
+	utils.LogVerbose("CLI", fmt.Sprintf("Resolved binaries whisper=%s ffmpeg=%s ffprobe=%s", cfg.WhisperBin, cfg.FFmpegBin, cfg.FFProbeBin))
 
-	sizeSeconds, err := utils.ParseDuration(*chunkSize)
+	err = run(cfg, startedAt, paths)
+	completedAt := time.Now().UTC()
+	if writeErr := writeRunMetadata(cfg, paths, startedAt, completedAt, err); writeErr != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", writeErr)
+		os.Exit(apperr.ExitCode(writeErr))
+	}
 	if err != nil {
-		fmt.Printf("Invalid chunk size: %v\n", err)
-		os.Exit(1)
-	}
-
-	language := whisper.NormalizeLanguage(*lang)
-	silenceNoise := -30
-	silenceMin := 0.5
-	maxDuration := 0.0
-	overlapSeconds := *overlap
-	carryPromptValue := *carryPrompt
-
-	if language == "tg" {
-		maxDuration = 25.0
-		if sizeSeconds > maxDuration {
-			sizeSeconds = maxDuration
-		}
-		silenceNoise = -35
-		silenceMin = 0.3
-		if *overlap < 0 {
-			overlapSeconds = 5.0
-		}
-		if !*noCarryPrompt {
-			carryPromptValue = true
-		}
-	}
-
-	if *overlap >= 0 {
-		overlapSeconds = *overlap
-	}
-	if overlapSeconds < 0 {
-		overlapSeconds = 0
-	}
-	if maxDuration > 0 && overlapSeconds >= maxDuration {
-		fmt.Println("--overlap must be smaller than the max chunk duration")
-		os.Exit(1)
-	}
-
-	if *noCarryPrompt {
-		carryPromptValue = false
-	}
-
-	if *concurrency == 0 {
-		*concurrency = 1
-		if count := runtime.NumCPU(); count > 0 {
-			*concurrency = count
-		}
-	}
-
-	if err := checkDependencies(); err != nil {
-		fmt.Printf("%v\n", err)
-		os.Exit(1)
-	}
-
-	config := config.Config{
-		InputPath:               inputPath,
-		OutputDir:               outputDir,
-		Model:                   *model,
-		ModelPath:               *modelPath,
-		Lang:                    language,
-		ChunkSizeSeconds:        sizeSeconds,
-		Concurrency:             *concurrency,
-		ModelDir:                *modelDir,
-		WhisperBin:              whisperBin,
-		MaxLen:                  *maxLen,
-		MaxContext:              *maxContext,
-		AudioCtx:                *audioCtx,
-		VAD:                     *vad,
-		VADMaxSpeechDurationSec: *vadMax,
-		NoFlashAttn:             *noFlash,
-		NoGPU:                   *noGPU,
-		SilenceNoiseDB:          silenceNoise,
-		SilenceMinDuration:      silenceMin,
-		MaxChunkDuration:        maxDuration,
-		OverlapSeconds:          overlapSeconds,
-		CarryPrompt:             carryPromptValue,
-		PromptLength:            *promptLength,
-	}
-
-	if err := run(config); err != nil {
-		fmt.Printf("%v\n", err)
-		os.Exit(1)
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		os.Exit(apperr.ExitCode(err))
 	}
 }
 
-func checkDependencies() error {
-	missing := []string{}
-	for _, name := range []string{"ffmpeg", "ffprobe"} {
-		if _, err := exec.LookPath(name); err != nil {
-			missing = append(missing, name)
+func parseConfig(args []string) (config.Config, error) {
+	fs := flag.NewFlagSet("transcribe", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+
+	input := fs.String("input", "", "Path to input audio file")
+	outputDir := fs.String("output-dir", "", "Directory for deterministic output files")
+	model := fs.String("model", "", "Model reference or local model path")
+	whisperBin := fs.String("whisper-bin", "", "Path to the whisper.cpp binary")
+	ffmpegBin := fs.String("ffmpeg-bin", "", "Path to the ffmpeg binary")
+	language := fs.String("language", "", "Explicit language code: en, tg, or ru")
+	languageMode := fs.String("language-mode", "", "Language mode: explicit or auto")
+	allowedLanguages := fs.String("allowed-languages", "", "Comma-separated allowed languages")
+	threads := fs.Int("threads", 0, "Number of transcription worker threads")
+	beamSize := fs.Int("beam-size", 0, "Beam size for whisper.cpp decoding")
+	temperature := fs.Float64("temperature", 0, "Temperature for whisper.cpp decoding")
+	vad := fs.Bool("vad", false, "Enable VAD")
+	vadModel := fs.String("vad-model", "", "Path or reference for a VAD model")
+	keepTemp := fs.Bool("keep-temp", false, "Keep temporary working files")
+	overwrite := fs.Bool("overwrite", false, "Overwrite required outputs if they already exist")
+	jsonPretty := fs.Bool("json-pretty", false, "Pretty-print JSON outputs")
+	timeoutSeconds := fs.Int("timeout-seconds", 0, "Global timeout in seconds")
+	logFormat := fs.String("log-format", defaultLogFormatText, "Log format: text or json")
+	verbose := fs.Bool("verbose", false, "Enable verbose logging")
+	jobID := fs.String("job-id", "", "Job identifier for traceability")
+	objectID := fs.String("object-id", "", "Object identifier for traceability")
+	sourceID := fs.String("source-id", "", "Source identifier for traceability")
+
+	if err := fs.Parse(args); err != nil {
+		return config.Config{}, apperr.Wrap(apperr.CodeInvalidArguments, err, "parse flags")
+	}
+	if fs.NArg() != 0 {
+		return config.Config{}, apperr.New(apperr.CodeInvalidArguments, fmt.Sprintf("unexpected positional arguments: %s", strings.Join(fs.Args(), " ")))
+	}
+
+	if strings.TrimSpace(*input) == "" || strings.TrimSpace(*outputDir) == "" || strings.TrimSpace(*model) == "" {
+		return config.Config{}, apperr.New(apperr.CodeInvalidArguments, "--input, --output-dir, and --model are required")
+	}
+
+	resolvedInput, err := filepath.Abs(*input)
+	if err != nil {
+		return config.Config{}, apperr.Wrap(apperr.CodeInvalidArguments, err, "resolve input path")
+	}
+	resolvedOutputDir, err := filepath.Abs(*outputDir)
+	if err != nil {
+		return config.Config{}, apperr.Wrap(apperr.CodeInvalidArguments, err, "resolve output directory")
+	}
+
+	if _, err := os.Stat(resolvedInput); err != nil {
+		return config.Config{}, apperr.New(apperr.CodeInputMissing, fmt.Sprintf("input file not found: %s", resolvedInput))
+	}
+	if err := utils.EnsureDir(resolvedOutputDir); err != nil {
+		return config.Config{}, apperr.Wrap(apperr.CodeOutputNotWritable, err, "create output directory")
+	}
+
+	resolvedModelDir, err := resolveModelDir()
+	if err != nil {
+		return config.Config{}, err
+	}
+
+	resolvedWhisperBin, err := resolveWhisperBin(*whisperBin)
+	if err != nil {
+		return config.Config{}, err
+	}
+	resolvedFFmpegBin, resolvedFFProbeBin, err := resolveFFmpegTools(*ffmpegBin)
+	if err != nil {
+		return config.Config{}, err
+	}
+
+	logValue := strings.TrimSpace(strings.ToLower(*logFormat))
+	if logValue == "" {
+		logValue = defaultLogFormatText
+	}
+	if logValue != defaultLogFormatText && logValue != defaultLogFormatJSON {
+		return config.Config{}, apperr.New(apperr.CodeInvalidArguments, fmt.Sprintf("--log-format must be one of: %s, %s", defaultLogFormatText, defaultLogFormatJSON))
+	}
+
+	languageValue := whisper.NormalizeLanguage(*language)
+	modeValue, err := resolveLanguageMode(*languageMode, languageValue)
+	if err != nil {
+		return config.Config{}, err
+	}
+	allowedValues, err := parseAllowedLanguages(*allowedLanguages)
+	if err != nil {
+		return config.Config{}, err
+	}
+
+	if languageValue != "" && !isSupportedLanguage(languageValue) {
+		return config.Config{}, apperr.New(apperr.CodeInvalidArguments, "--language must be one of: en, tg, ru")
+	}
+	if *threads < 0 {
+		return config.Config{}, apperr.New(apperr.CodeInvalidArguments, "--threads must be zero or positive")
+	}
+	if *beamSize < 0 {
+		return config.Config{}, apperr.New(apperr.CodeInvalidArguments, "--beam-size must be zero or positive")
+	}
+	if *temperature < 0 {
+		return config.Config{}, apperr.New(apperr.CodeInvalidArguments, "--temperature must be zero or positive")
+	}
+	if *timeoutSeconds < 0 {
+		return config.Config{}, apperr.New(apperr.CodeInvalidArguments, "--timeout-seconds must be zero or positive")
+	}
+
+	workerCount := *threads
+	if workerCount == 0 {
+		workerCount = runtime.NumCPU()
+		if workerCount < 1 {
+			workerCount = 1
+		}
+	}
+
+	chunkSizeSeconds, err := utils.ParseDuration(defaultChunkSize)
+	if err != nil {
+		return config.Config{}, apperr.Wrap(apperr.CodeInternal, err, "parse default chunk size")
+	}
+
+	if err := checkDependencies(resolvedFFmpegBin, resolvedFFProbeBin); err != nil {
+		return config.Config{}, err
+	}
+
+	return config.Config{
+		InputPath:               resolvedInput,
+		OutputDir:               resolvedOutputDir,
+		Model:                   strings.TrimSpace(*model),
+		WhisperBin:              resolvedWhisperBin,
+		FFmpegBin:               resolvedFFmpegBin,
+		FFProbeBin:              resolvedFFProbeBin,
+		Lang:                    languageValue,
+		LanguageMode:            modeValue,
+		AllowedLanguages:        allowedValues,
+		BeamSize:                *beamSize,
+		Temperature:             *temperature,
+		VADModel:                strings.TrimSpace(*vadModel),
+		KeepTemp:                *keepTemp,
+		Overwrite:               *overwrite,
+		JSONPretty:              *jsonPretty,
+		TimeoutSeconds:          *timeoutSeconds,
+		LogFormat:               logValue,
+		Verbose:                 *verbose,
+		JobID:                   strings.TrimSpace(*jobID),
+		ObjectID:                strings.TrimSpace(*objectID),
+		SourceID:                strings.TrimSpace(*sourceID),
+		ChunkSizeSeconds:        chunkSizeSeconds,
+		Concurrency:             workerCount,
+		ModelDir:                resolvedModelDir,
+		MaxLen:                  0,
+		MaxContext:              0,
+		AudioCtx:                0,
+		VAD:                     *vad,
+		VADMaxSpeechDurationSec: 0,
+		NoFlashAttn:             false,
+		NoGPU:                   false,
+		SilenceNoiseDB:          -30,
+		SilenceMinDuration:      0.5,
+		MaxChunkDuration:        0,
+		OverlapSeconds:          0,
+		CarryPrompt:             false,
+		PromptLength:            defaultPromptLength,
+	}, nil
+}
+
+func resolveModelDir() (string, error) {
+	if env := os.Getenv("TRANSCRIBE_MODEL_DIR"); env != "" {
+		return env, nil
+	}
+	cacheDir, err := utils.DefaultCacheDir()
+	if err != nil {
+		return "", apperr.Wrap(apperr.CodeModelFailure, err, "resolve model cache directory")
+	}
+	return cacheDir, nil
+}
+
+func resolveWhisperBin(value string) (string, error) {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		path, err := whisper.EnsureWhisperBin()
+		if err != nil {
+			return "", apperr.Wrap(apperr.CodeWhisperFailure, err, "resolve whisper binary")
+		}
+		return path, nil
+	}
+	path, err := filepath.Abs(trimmed)
+	if err != nil {
+		return "", apperr.Wrap(apperr.CodeWhisperFailure, err, "resolve whisper binary path")
+	}
+	if _, err := os.Stat(path); err != nil {
+		return "", apperr.New(apperr.CodeWhisperFailure, fmt.Sprintf("whisper binary not found: %s", path))
+	}
+	return path, nil
+}
+
+func resolveFFmpegTools(value string) (string, string, error) {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		ffmpegPath, err := exec.LookPath("ffmpeg")
+		if err != nil {
+			return "", "", apperr.New(apperr.CodeFFmpegFailure, "ffmpeg binary not found in PATH")
+		}
+		ffprobePath, err := exec.LookPath("ffprobe")
+		if err != nil {
+			return "", "", apperr.New(apperr.CodeFFmpegFailure, "ffprobe binary not found in PATH")
+		}
+		return ffmpegPath, ffprobePath, nil
+	}
+
+	ffmpegPath, err := filepath.Abs(trimmed)
+	if err != nil {
+		return "", "", apperr.Wrap(apperr.CodeFFmpegFailure, err, "resolve ffmpeg binary path")
+	}
+	if _, err := os.Stat(ffmpegPath); err != nil {
+		return "", "", apperr.New(apperr.CodeFFmpegFailure, fmt.Sprintf("ffmpeg binary not found: %s", ffmpegPath))
+	}
+
+	ffprobePath := filepath.Join(filepath.Dir(ffmpegPath), "ffprobe")
+	if _, err := os.Stat(ffprobePath); err != nil {
+		resolvedFFProbe, lookupErr := exec.LookPath("ffprobe")
+		if lookupErr != nil {
+			return "", "", apperr.New(apperr.CodeFFmpegFailure, "ffprobe binary not found alongside ffmpeg-bin or in PATH")
+		}
+		ffprobePath = resolvedFFProbe
+	}
+
+	return ffmpegPath, ffprobePath, nil
+}
+
+func resolveLanguageMode(value string, language string) (string, error) {
+	mode := strings.TrimSpace(strings.ToLower(value))
+	if language != "" {
+		if mode == "" || mode == defaultLanguageModeAuto {
+			return defaultLanguageModeExplicit, nil
+		}
+	}
+	if mode == "" {
+		return defaultLanguageModeAuto, nil
+	}
+	if mode != defaultLanguageModeExplicit && mode != defaultLanguageModeAuto {
+		return "", apperr.New(apperr.CodeInvalidArguments, fmt.Sprintf("--language-mode must be one of: %s, %s", defaultLanguageModeExplicit, defaultLanguageModeAuto))
+	}
+	if mode == defaultLanguageModeExplicit && language == "" {
+		return "", apperr.New(apperr.CodeInvalidArguments, "--language-mode=explicit requires --language")
+	}
+	return mode, nil
+}
+
+func parseAllowedLanguages(value string) ([]string, error) {
+	if strings.TrimSpace(value) == "" {
+		return nil, nil
+	}
+	parts := strings.Split(value, ",")
+	allowed := make([]string, 0, len(parts))
+	seen := make(map[string]struct{}, len(parts))
+	for _, part := range parts {
+		lang := strings.TrimSpace(strings.ToLower(part))
+		if lang == "" {
+			continue
+		}
+		if !isSupportedLanguage(lang) {
+			return nil, apperr.New(apperr.CodeInvalidArguments, "--allowed-languages may only contain: en, tg, ru")
+		}
+		if _, ok := seen[lang]; ok {
+			continue
+		}
+		seen[lang] = struct{}{}
+		allowed = append(allowed, lang)
+	}
+	if len(allowed) == 0 {
+		return nil, apperr.New(apperr.CodeInvalidArguments, "--allowed-languages must include at least one supported language")
+	}
+	return allowed, nil
+}
+
+func isSupportedLanguage(value string) bool {
+	switch value {
+	case "en", "tg", "ru":
+		return true
+	default:
+		return false
+	}
+}
+
+func checkDependencies(ffmpegBin string, ffprobeBin string) error {
+	missing := make([]string, 0, 2)
+	for _, tool := range []struct {
+		name string
+		path string
+	}{
+		{name: "ffmpeg", path: ffmpegBin},
+		{name: "ffprobe", path: ffprobeBin},
+	} {
+		if strings.TrimSpace(tool.path) == "" {
+			missing = append(missing, tool.name)
+			continue
+		}
+		if _, err := os.Stat(tool.path); err != nil {
+			missing = append(missing, tool.name)
 		}
 	}
 	if len(missing) > 0 {
-		return fmt.Errorf("missing dependencies: %s", strings.Join(missing, ", "))
+		return apperr.New(apperr.CodeFFmpegFailure, fmt.Sprintf("missing dependencies: %s", strings.Join(missing, ", ")))
 	}
 	return nil
 }
 
-func run(cfg config.Config) error {
+func run(cfg config.Config, startedAt time.Time, paths output.Paths) error {
 	utils.LogStage("CLI", "Preparing transcription")
+	if err := output.CheckRequiredOutputs(paths, cfg.Overwrite); err != nil {
+		return apperr.Wrap(apperr.CodeOutputValidation, err, "preflight output check")
+	}
+	staged := output.RequiredStagedPaths(paths)
+	defer output.CleanupStagedOutputs(staged)
+	workDir := filepath.Join(cfg.OutputDir, ".transcribe-work")
+	defer func() {
+		if err := splitter.CleanupWorkDir(workDir, cfg.KeepTemp); err != nil {
+			utils.LogStage("CLEANUP", fmt.Sprintf("Failed to remove temp files: %v", err))
+		}
+	}()
 
-	modelPath, err := whisper.EnsureModel(cfg.Model, cfg.Lang, cfg.ModelDir, cfg.ModelPath)
+	modelPath, err := whisper.EnsureModel(cfg.Model, cfg.Lang, cfg.ModelDir, "")
 	if err != nil {
-		return err
+		return apperr.Wrap(apperr.CodeModelFailure, err, "resolve model")
 	}
-	modelLabel := whisper.NormalizeModelName(cfg.Model)
-	if cfg.Lang == "tg" {
-		modelLabel = whisper.TajikModelRepo
+	if err := whisper.ValidateModelLanguage(modelPath, cfg.Lang, cfg.LanguageMode == defaultLanguageModeAuto); err != nil {
+		return apperr.Wrap(apperr.CodeModelFailure, err, "validate model language compatibility")
 	}
+	modelLabel := whisper.ModelVariant(cfg.Model, modelPath)
 	utils.LogStage("MODEL", fmt.Sprintf("Using model %s", modelLabel))
+	utils.LogVerbose("MODEL", fmt.Sprintf("Resolved model path %s", modelPath))
 
 	useGPU := whisper.DetectGPU()
 	if cfg.NoGPU {
@@ -216,17 +398,24 @@ func run(cfg config.Config) error {
 	if cfg.MaxChunkDuration > 0 {
 		maxDuration = &cfg.MaxChunkDuration
 	}
+	normalizedInput, err := splitter.NormalizeAudio(cfg.InputPath, workDir, cfg.FFmpegBin)
+	if err != nil {
+		return apperr.Wrap(apperr.CodeFFmpegFailure, err, "normalize input audio")
+	}
+	utils.LogVerbose("NORMALIZE", fmt.Sprintf("Normalized audio path %s", normalizedInput))
 	chunks, err := splitter.ExtractChunks(
-		cfg.InputPath,
-		cfg.OutputDir,
+		normalizedInput,
+		workDir,
 		cfg.ChunkSizeSeconds,
 		cfg.SilenceNoiseDB,
 		cfg.SilenceMinDuration,
 		maxDuration,
 		cfg.OverlapSeconds,
+		cfg.FFmpegBin,
+		cfg.FFProbeBin,
 	)
 	if err != nil {
-		return err
+		return apperr.Wrap(apperr.CodeFFmpegFailure, err, "extract audio chunks")
 	}
 
 	results, err := worker.TranscribeChunks(chunks, worker.Options{
@@ -242,11 +431,11 @@ func run(cfg config.Config) error {
 		NoFlashAttn:             cfg.NoFlashAttn,
 		CarryPrompt:             cfg.CarryPrompt,
 		PromptLength:            cfg.PromptLength,
-		OutputDir:               filepath.Join(cfg.OutputDir, "whisper"),
+		OutputDir:               filepath.Join(workDir, "whisper"),
 		Concurrency:             cfg.Concurrency,
 	})
 	if err != nil {
-		return err
+		return apperr.Wrap(apperr.CodeWhisperFailure, err, "transcribe chunks")
 	}
 
 	detectedLanguage := cfg.Lang
@@ -259,22 +448,171 @@ func run(cfg config.Config) error {
 		}
 	}
 
-	totalDuration, err := splitter.GetMediaDuration(cfg.InputPath)
+	totalDuration, err := splitter.GetMediaDuration(normalizedInput, cfg.FFProbeBin)
 	if err != nil {
-		return err
+		return apperr.Wrap(apperr.CodeFFmpegFailure, err, "read input duration")
 	}
 	metadata, segments, text := merge.MergeResults(results, totalDuration, modelLabel, detectedLanguage)
+	completedAt := time.Now().UTC()
+	transcriptPayload := output.BuildTranscriptPayload(
+		metadata,
+		segments,
+		text,
+		cfg.Lang,
+		cfg.LanguageMode,
+		cfg.WhisperBin,
+		modelPath,
+		cfg.InputPath,
+		startedAt,
+		completedAt,
+	)
+	textOutput := output.NoSpeechText(text)
+	runPayload := buildRunPayload(cfg, startedAt, completedAt, nil, modelPath)
 
-	base := strings.TrimSuffix(filepath.Base(cfg.InputPath), filepath.Ext(cfg.InputPath))
-	if _, err := output.WriteTXT(cfg.OutputDir, base, text); err != nil {
-		return err
+	if _, err := output.WriteTXT(staged.TranscriptTXT, textOutput); err != nil {
+		return apperr.Wrap(apperr.CodeOutputValidation, err, "write transcript text output")
 	}
-	if _, err := output.WriteJSON(cfg.OutputDir, base, metadata, segments); err != nil {
-		return err
+	if _, err := output.WriteTranscriptJSON(staged.TranscriptJSON, transcriptPayload, cfg.JSONPretty); err != nil {
+		return apperr.Wrap(apperr.CodeOutputValidation, err, "write transcript json output")
 	}
-	if _, err := output.WriteSRT(cfg.OutputDir, base, segments); err != nil {
-		return err
+	if _, err := output.WriteRunJSON(staged.RunJSON, runPayload, cfg.JSONPretty); err != nil {
+		return apperr.Wrap(apperr.CodeOutputValidation, err, "write run metadata output")
+	}
+	if err := output.ValidateSuccessOutputs(output.Paths{
+		TranscriptTXT:  staged.TranscriptTXT,
+		TranscriptJSON: staged.TranscriptJSON,
+		RunJSON:        staged.RunJSON,
+	}, transcriptPayload, runPayload); err != nil {
+		return apperr.Wrap(apperr.CodeOutputValidation, err, "validate staged outputs")
+	}
+	if err := output.PromoteStagedOutputs(staged, paths); err != nil {
+		return apperr.Wrap(apperr.CodeOutputValidation, err, "promote staged outputs")
+	}
+	if _, err := output.WriteSRT(paths.RawSRT, segments); err != nil {
+		return apperr.Wrap(apperr.CodeOutputValidation, err, "write optional srt output")
 	}
 	utils.LogStage("CLI", "Done")
 	return nil
+}
+
+func writeRunMetadata(cfg config.Config, paths output.Paths, startedAt time.Time, completedAt time.Time, runErr error) error {
+	if strings.TrimSpace(cfg.OutputDir) == "" {
+		return nil
+	}
+	if err := utils.EnsureDir(cfg.OutputDir); err != nil {
+		if runErr != nil {
+			return runErr
+		}
+		return apperr.Wrap(apperr.CodeOutputNotWritable, err, "prepare output directory for run metadata")
+	}
+	if runErr != nil && !cfg.Overwrite {
+		if _, err := os.Stat(paths.RunJSON); err == nil {
+			return nil
+		}
+	}
+
+	modelPath := strings.TrimSpace(cfg.Model)
+	if _, err := os.Stat(modelPath); err != nil {
+		modelPath = ""
+	}
+
+	payload := buildRunPayload(cfg, startedAt, completedAt, runErr, modelPath)
+
+	if _, err := output.WriteRunJSON(paths.RunJSON, payload, cfg.JSONPretty); err != nil {
+		if runErr != nil {
+			return apperr.Wrap(apperr.CodeOutputValidation, err, "write run metadata after failure")
+		}
+		return apperr.Wrap(apperr.CodeOutputValidation, err, "write run metadata")
+	}
+	return nil
+}
+
+func buildRunPayload(cfg config.Config, startedAt time.Time, completedAt time.Time, runErr error, modelPath string) output.RunPayload {
+	payload := output.RunPayload{
+		SchemaVersion: "1.0",
+		Status:        runStatus(runErr),
+		CLI: output.RunCLI{
+			Version: cliVersion,
+			Task:    "transcribe",
+		},
+		Invocation: map[string]any{
+			"input":             cfg.InputPath,
+			"output_dir":        cfg.OutputDir,
+			"model":             cfg.Model,
+			"language":          cfg.Lang,
+			"language_mode":     cfg.LanguageMode,
+			"allowed_languages": cfg.AllowedLanguages,
+			"threads":           cfg.Concurrency,
+			"beam_size":         cfg.BeamSize,
+			"temperature":       cfg.Temperature,
+			"vad":               cfg.VAD,
+			"vad_model":         cfg.VADModel,
+			"keep_temp":         cfg.KeepTemp,
+			"overwrite":         cfg.Overwrite,
+			"json_pretty":       cfg.JSONPretty,
+			"timeout_seconds":   cfg.TimeoutSeconds,
+			"log_format":        cfg.LogFormat,
+			"verbose":           cfg.Verbose,
+		},
+		ResolvedPaths: output.RunResolvedPaths{
+			InputPath:  cfg.InputPath,
+			OutputDir:  cfg.OutputDir,
+			WhisperBin: cfg.WhisperBin,
+			FFmpegBin:  cfg.FFmpegBin,
+			FFprobeBin: cfg.FFProbeBin,
+			ModelPath:  modelPath,
+		},
+		Normalization: output.RunNormalization{
+			Format:       "wav",
+			SampleRateHz: 16000,
+			Channels:     1,
+			Codec:        "pcm_s16le",
+		},
+		OutputFiles: outputFiles(runErr),
+		Timing: output.TranscriptTiming{
+			StartedAt:   startedAt.UTC().Format(time.RFC3339),
+			CompletedAt: completedAt.UTC().Format(time.RFC3339),
+			RuntimeMS:   int(completedAt.Sub(startedAt).Milliseconds()),
+		},
+		Metadata: buildRunMetadata(cfg),
+	}
+	if runErr != nil {
+		payload.Error = &output.RunError{
+			Code:    apperr.ExitCode(runErr),
+			Message: runErr.Error(),
+		}
+	}
+	return payload
+}
+
+func buildRunMetadata(cfg config.Config) map[string]string {
+	metadata := map[string]string{}
+	if cfg.JobID != "" {
+		metadata["job_id"] = cfg.JobID
+	}
+	if cfg.ObjectID != "" {
+		metadata["object_id"] = cfg.ObjectID
+	}
+	if cfg.SourceID != "" {
+		metadata["source_id"] = cfg.SourceID
+	}
+	if len(metadata) == 0 {
+		return nil
+	}
+	return metadata
+}
+
+func runStatus(err error) string {
+	if err != nil {
+		return "failed"
+	}
+	return "completed"
+}
+
+func outputFiles(runErr error) []string {
+	files := []string{output.RunJSONName}
+	if runErr == nil {
+		files = append(files, output.TranscriptTXTName, output.TranscriptJSONName, output.RawSRTName)
+	}
+	return files
 }

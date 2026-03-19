@@ -2,6 +2,7 @@ package utils
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
@@ -20,6 +22,7 @@ type CommandError struct {
 	Command []string
 	Stdout  string
 	Stderr  string
+	Cause   error
 }
 
 func (e *CommandError) Error() string {
@@ -33,8 +36,56 @@ func (e *CommandError) Error() string {
 	return strings.Join(parts, "\n")
 }
 
+func (e *CommandError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Cause
+}
+
+var (
+	logFormat       = "text"
+	verboseLogging  bool
+	commandDeadline time.Time
+)
+
+func ConfigureLogging(format string, verbose bool) {
+	value := strings.TrimSpace(strings.ToLower(format))
+	if value == "" {
+		value = "text"
+	}
+	logFormat = value
+	verboseLogging = verbose
+}
+
+func SetCommandTimeout(timeout time.Duration) {
+	if timeout <= 0 {
+		commandDeadline = time.Time{}
+		return
+	}
+	commandDeadline = time.Now().Add(timeout)
+}
+
 func LogStage(stage, message string) {
+	if logFormat == "json" {
+		payload := map[string]any{
+			"ts":      time.Now().UTC().Format(time.RFC3339),
+			"stage":   stage,
+			"message": message,
+		}
+		data, err := json.Marshal(payload)
+		if err == nil {
+			log.Print(string(data))
+			return
+		}
+	}
 	log.Printf("%s: %s", stage, message)
+}
+
+func LogVerbose(stage, message string) {
+	if verboseLogging {
+		LogStage(stage, message)
+	}
 }
 
 func EnsureDir(path string) error {
@@ -69,7 +120,20 @@ func RunCommand(cmd []string, env map[string]string) (string, string, error) {
 	if len(cmd) == 0 {
 		return "", "", errors.New("empty command")
 	}
-	command := exec.Command(cmd[0], cmd[1:]...)
+	ctx := context.Background()
+	var cancel context.CancelFunc
+	if !commandDeadline.IsZero() {
+		if time.Now().After(commandDeadline) {
+			return "", "", &CommandError{
+				Message: "Command timed out",
+				Command: cmd,
+				Cause:   context.DeadlineExceeded,
+			}
+		}
+		ctx, cancel = context.WithDeadline(ctx, commandDeadline)
+		defer cancel()
+	}
+	command := exec.CommandContext(ctx, cmd[0], cmd[1:]...)
 	if env != nil {
 		merged := os.Environ()
 		for key, value := range env {
@@ -81,15 +145,21 @@ func RunCommand(cmd []string, env map[string]string) (string, string, error) {
 	var stderrBuf bytes.Buffer
 	command.Stdout = &stdoutBuf
 	command.Stderr = &stderrBuf
+	LogVerbose("CMD", strings.Join(cmd, " "))
 	err := command.Run()
 	stdout := stdoutBuf.String()
 	stderr := stderrBuf.String()
 	if err != nil {
+		message := "Command failed"
+		if errors.Is(err, context.DeadlineExceeded) {
+			message = "Command timed out"
+		}
 		return stdout, stderr, &CommandError{
-			Message: "Command failed",
+			Message: message,
 			Command: cmd,
 			Stdout:  stdout,
 			Stderr:  stderr,
+			Cause:   err,
 		}
 	}
 	return stdout, stderr, nil

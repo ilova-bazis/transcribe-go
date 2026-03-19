@@ -4,12 +4,27 @@ type Config struct {
 	InputPath               string
 	OutputDir               string
 	Model                   string
-	ModelPath               string
+	WhisperBin              string
+	FFmpegBin               string
+	FFProbeBin              string
 	Lang                    string
+	LanguageMode            string
+	AllowedLanguages        []string
+	BeamSize                int
+	Temperature             float64
+	VADModel                string
+	KeepTemp                bool
+	Overwrite               bool
+	JSONPretty              bool
+	TimeoutSeconds          int
+	LogFormat               string
+	Verbose                 bool
+	JobID                   string
+	ObjectID                string
+	SourceID                string
 	ChunkSizeSeconds        float64
 	Concurrency             int
 	ModelDir                string
-	WhisperBin              string
 	MaxLen                  int
 	MaxContext              int
 	AudioCtx                int
